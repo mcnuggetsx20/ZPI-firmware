@@ -1,0 +1,4 @@
+arm-none-eabi-gcc
+arm-none-eabi-newlib
+arm-none-eabi-binutils
+python-pipx
