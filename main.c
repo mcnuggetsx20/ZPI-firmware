@@ -21,9 +21,6 @@ BMI270 imu;
 
 const uint8_t BMI270_ADDR = 0x68;
 
-/*WARNING(bartek):
- * te structy sa w little endian. Zeby to poprawnie odczytac w kotlinie
- * trzeba bedzie tam przekonwertowac to na big endian */
 struct __attribute__((packed)) imu_data
 {
     i16 accelX;
@@ -36,11 +33,10 @@ struct __attribute__((packed)) imu_data
 
 struct __attribute__((packed)) data_packet
 {
-    u32 timestamp;
+    u32 timestampUs;
     u8 refreshHz;
     struct imu_data imuData;
 };
-/**/
 
 static_assert(
         sizeof(struct data_packet) == 17,
@@ -66,8 +62,6 @@ const char* DATA_UUID =
 const char* RATE_UUID =
   "7A200002-2A1B-4C3D-8E5F-123456789ABC";
 
-BLEService sensorService = sensorService(SERVICE_UUID);
-
 BLEService bleService(SERVICE_UUID);
 BLECharacteristic dataCharacteristic(
     DATA_UUID,
@@ -79,50 +73,76 @@ BLECharacteristic rateCharacteristic(
     BLEWrite,
     sizeof(plex.packet.refreshHz));
 
+#define SecondsToMicro(s) ((s) * 1000000)
+
 void setup() {
     Serial.begin(115200);
-    while(!Serial)
-    {
-        delay(10);
-    }
     Wire.begin(); 
+    Wire.setClock(400000);
 
-    if(!BLE.begin())
+    b32 success = false;
+    if(BLE.begin())
+    {
+        Serial.println("BLE: ok");
+
+        BLE.setLocalName("czujnik");
+        BLE.setAdvertisedService(bleService);
+        bleService.addCharacteristic(dataCharacteristic);
+        bleService.addCharacteristic(rateCharacteristic);
+        BLE.addService(bleService);
+        BLE.advertise();
+
+        int result = imu.beginI2C(BMI270_ADDR);
+        if(result == BMI2_OK)
+        {
+            Serial.println("BMI270: ok");
+            plex.packet.refreshHz = 10;
+            success = true;
+        }
+        else
+        {
+            Serial.println("BMI270: blad");
+        }
+    }
+    else
+    {
+        Serial.println("BLE: blad");
+    }
+
+    if(success == false)
     {
         while(1);
     }
-    BLE.setLocalName("czujnik");
-    BLE.setAdvertisedService(sensorService);
-    BLE.addService(sensorService);
-    BLE.advertise();
-
-    int result = imu.beginI2C(BMI270_ADDR);
-    if(result != BMI2_OK)
-    {
-        Serial.println("Blad inicjalizacji bmi270");
-        while(1);
-    }
-    Serial.println("inicjalizacja przeszla pomyslnie");
-
-    plex.packet.refreshHz = 10;
+    return;
 }
 
 void loop() {
-    u32 intervalUs = 1000000 / plex.packet.refreshHz;
-    u32 timeNowUs = micros();
-    u32 elapsedUs = (timeNowUs - plex.lastMeasureTimeUs);
-
     BLEDevice ble = BLE.central();
-#if 1
-    if(ble.connected())
-#else
+#if 0
     if(true)
-#endif
     {
-        // BLE.poll();
+#else
+    if(ble.connected())
+    {
+        BLE.poll();
+        if(rateCharacteristic.written())
+        {
+            u8 newHz = 0;
+            rateCharacteristic.readValue(&newHz, sizeof(newHz));
+            if(newHz > 0)
+            {
+                plex.packet.refreshHz = newHz;
+            }
+        }
+#endif
+
+        u32 intervalUs = 1000000 / plex.packet.refreshHz;
+        u32 timeNowUs = micros();
+        u32 elapsedUs = (timeNowUs - plex.lastMeasureTimeUs);
+
         if(elapsedUs >= intervalUs)
         {
-            plex.lastMeasureTimeUs = micros();
+            plex.lastMeasureTimeUs = timeNowUs;
             Wire.beginTransmission(BMI270_ADDR);
             /*NOTE(bartek): 
              * 0x0c to adres poczatku rejestru, w ktorym przechowywane sa
@@ -145,23 +165,23 @@ void loop() {
                 imuPointer[bytesWritten++] = Wire.read();
             }
 
-            plex.packet.timestamp = (u32)millis();
+            plex.packet.timestampUs = micros();
 
             dataCharacteristic.writeValue((u8 *)&plex.packet, sizeof(plex.packet));
-        }
 #if 1
-        char buf[128];
-        snprintf(buf, sizeof(buf),
-                "akcelerometr: %d,%d,%d\nżyroskop: %d,%d,%d\nlastMeasure: %u\n",
-                plex.packet.imuData.accelX,
-                plex.packet.imuData.accelY,
-                plex.packet.imuData.accelZ,
-                plex.packet.imuData.gyroX,
-                plex.packet.imuData.gyroY,
-                plex.packet.imuData.gyroZ,
-                plex.lastMeasureTimeUs);
+            char buf[128];
+            snprintf(buf, sizeof(buf),
+                    "akcelerometr: %d,%d,%d\nżyroskop: %d,%d,%d\nlastMeasure: %u\n",
+                    plex.packet.imuData.accelX,
+                    plex.packet.imuData.accelY,
+                    plex.packet.imuData.accelZ,
+                    plex.packet.imuData.gyroX,
+                    plex.packet.imuData.gyroY,
+                    plex.packet.imuData.gyroZ,
+                    plex.lastMeasureTimeUs);
 
-        Serial.print(buf);
+            Serial.print(buf);
 #endif
+        }
     }
 }
