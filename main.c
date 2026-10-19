@@ -42,8 +42,12 @@ struct __attribute__((packed)) data_packet
 };
 /**/
 
-static_assert(sizeof(struct data_packet) == 17, "Nieprawidlowy rozmiar struct data_packet");
-static_assert(sizeof(struct imu_data) == 12, "Nieprawidlowy rozmiar struct imu_data");
+static_assert(
+        sizeof(struct data_packet) == 17,
+        "Nieprawidlowy rozmiar struct data_packet");
+static_assert(
+        sizeof(struct imu_data) == 12,
+        "Nieprawidlowy rozmiar struct imu_data");
 
 struct plex
 {
@@ -80,6 +84,12 @@ void setup() {
         delay(10);
     }
     Wire.begin(); 
+
+    if(!BLE.begin())
+    {
+        Serial.println("Blad inicjalizacji bmi270");
+        while(1);
+    }
 
     int result = imu.beginI2C(BMI270_ADDR);
     if(result != BMI2_OK)
