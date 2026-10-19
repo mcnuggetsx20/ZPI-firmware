@@ -66,6 +66,8 @@ const char* DATA_UUID =
 const char* RATE_UUID =
   "7A200002-2A1B-4C3D-8E5F-123456789ABC";
 
+BLEService sensorService = sensorService(SERVICE_UUID);
+
 BLEService bleService(SERVICE_UUID);
 BLECharacteristic dataCharacteristic(
     DATA_UUID,
@@ -87,9 +89,12 @@ void setup() {
 
     if(!BLE.begin())
     {
-        Serial.println("Blad inicjalizacji bmi270");
         while(1);
     }
+    BLE.setLocalName("czujnik");
+    BLE.setAdvertisedService(sensorService);
+    BLE.addService(sensorService);
+    BLE.advertise();
 
     int result = imu.beginI2C(BMI270_ADDR);
     if(result != BMI2_OK)
@@ -108,7 +113,7 @@ void loop() {
     u32 elapsedUs = (timeNowUs - plex.lastMeasureTimeUs);
 
     BLEDevice ble = BLE.central();
-#if 0
+#if 1
     if(ble.connected())
 #else
     if(true)
