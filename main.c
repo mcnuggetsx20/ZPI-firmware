@@ -20,6 +20,21 @@ typedef u32  b32;
 BMI270 imu;
 
 const uint8_t BMI270_ADDR = 0x68;
+#define ACC_RANGE_ADDR = 0x41;
+#define GYRO_RANGE_ADDR = 0x43;
+
+#define ACC_RANGE_2G 0x00
+#define ACC_RANGE_4G 0x01
+#define ACC_RANGE_8G 0x02
+#define ACC_RANGE_16G 0x03
+
+#define GYRO_RANGE_2000DPS 0x00
+#define GYRO_RANGE_1000DPS 0x01
+#define GYRO_RANGE_500DPS 0x02
+#define GYRO_RANGE_250DPS 0x03
+#define GYRO_RANGE_125DPS 0x04
+
+typedef u8 ranges_t;
 
 struct __attribute__((packed)) imu_data
 {
@@ -35,11 +50,12 @@ struct __attribute__((packed)) data_packet
 {
     u32 timestampUs;
     u8 refreshHz;
+    ranges_t sensorRanges;
     struct imu_data imuData;
 };
 
 static_assert(
-        sizeof(struct data_packet) == 17,
+        sizeof(struct data_packet) == 18,
         "Nieprawidlowy rozmiar struct data_packet");
 static_assert(
         sizeof(struct imu_data) == 12,
@@ -75,7 +91,8 @@ BLECharacteristic rateCharacteristic(
 
 #define SecondsToMicro(s) ((s) * 1000000)
 
-void setup() {
+void setup()
+{
     Serial.begin(115200);
     Wire.begin(); 
     Wire.setClock(400000);
@@ -97,6 +114,26 @@ void setup() {
         {
             Serial.println("BMI270: ok");
             plex.packet.refreshHz = 10;
+
+            /*WARNING(bartek): ten blok jest scisle ze soba samym zwiazany,
+             * jakiekolwiek zmiany musza byc wprowadzane na caly ten blok */
+            {
+                u8 chosenAccRange = ACC_RANGE_4G;
+                Wire.beginTransmission(BMI270_ADDR);
+                Wire.write(ACC_RANGE_ADDR);
+                Wire.write(chosenAccRange);
+                Wire.endTransmission();
+
+                u8 chosenGyroRange = GYRO_RANGE_1000DPS;
+                Wire.beginTransmission(BMI270_ADDR);
+                Wire.write(GYRO_RANGE_ADDR);
+                Wire.write(chosenGyroRange);
+                Wire.endTransmission();
+
+                plex.packet.sensorRanges = ((u8)chosenAccRange << 4) | ((u8)chosenGyroRange);
+            }
+            /**/
+
             success = true;
         }
         else
