@@ -20,8 +20,8 @@ typedef u32  b32;
 BMI270 imu;
 
 const uint8_t BMI270_ADDR = 0x68;
-#define ACC_RANGE_ADDR = 0x41;
-#define GYRO_RANGE_ADDR = 0x43;
+#define ACC_RANGE_ADDR 0x41
+#define GYRO_RANGE_ADDR 0x43
 
 #define ACC_RANGE_2G 0x00
 #define ACC_RANGE_4G 0x01
@@ -205,7 +205,7 @@ void loop() {
             plex.packet.timestampUs = micros();
 
             dataCharacteristic.writeValue((u8 *)&plex.packet, sizeof(plex.packet));
-#if 1
+#if 0
             char buf[128];
             snprintf(buf, sizeof(buf),
                     "akcelerometr: %d,%d,%d\nżyroskop: %d,%d,%d\nlastMeasure: %u\n",
