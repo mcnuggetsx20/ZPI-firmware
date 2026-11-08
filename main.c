@@ -18,6 +18,8 @@ typedef u32  b32;
 #define true 1
 #define false 0
 
+#define ArrayCount(arr) (sizeof((arr)) / sizeof((arr)[0]))
+
 BMI270 imu;
 
 #define BLE_INVALID_HANDLE 0xffff
@@ -42,27 +44,34 @@ typedef u8 ranges_t;
 
 struct __attribute__((packed)) imu_data
 {
-    i16 accelX;
-    i16 accelY;
-    i16 accelZ;
     i16 gyroX;
     i16 gyroY;
     i16 gyroZ;
+    i16 accelX;
+    i16 accelY;
+    i16 accelZ;
 };
 
-#define MAX_READS_PER_FRAME 247 / sizeof(struct data_packet)
 #define BLE_SEND_INTERVAL_US 15000
 struct __attribute__((packed)) data_packet
 {
-    u32 timestampUs;
-    u8 readsPerFrame;
-    ranges_t sensorRanges;
-    struct imu_data[MAX_READS_PER_FRAME] imuData;
+    union
+    {
+        struct __attribute__((packed))
+        {
+            u32 timestampUs;
+            u8 readsPerFrame;
+            ranges_t sensorRanges;
+        };
+        header;
+    };
+    struct imu_data imuData[32];
 };
 
 static_assert(
-        sizeof(struct data_packet) == 18,
+        sizeof(struct data_packet) ==  4 + 1 + 1 + 32 * sizeof(struct imu_data)
         "Nieprawidlowy rozmiar struct data_packet");
+
 static_assert(
         sizeof(struct imu_data) == 12,
         "Nieprawidlowy rozmiar struct imu_data");
@@ -70,8 +79,6 @@ static_assert(
 struct plex
 {
     struct data_packet packet;
-    u32 imuDataCursor;
-    u32 lastMeasureTimeUs;
     u32 lastSendTimeUs;
 
     u16 connectionHandle;
@@ -101,7 +108,7 @@ BLECharacteristic dataCharacteristic(
 BLECharacteristic rateCharacteristic(
     RATE_UUID,
     BLEWrite,
-    sizeof(plex.packet.refreshHz));
+    sizeof(plex.packet.readsPerFrame));
 
 #define SecondsToMicro(s) ((s) * 1000000)
 
@@ -113,11 +120,15 @@ CharToHexDigit(char c)
     {
         result = c - '0';
     }
-    else if((c >= 'a' && c <= 'f') || 
-            (c >= 'A' && c <= 'F'))
+    else if(c >= 'a' && c <= 'f')
     {
         result = c - 'a' + 10;
     }
+    else if(c >= 'A' && c <= 'F')
+    {
+        result = c - 'A' + 10;
+    }
+
     return result;
 }
 
@@ -142,8 +153,8 @@ GetConnectionHandle(BLEDevice &central)
             return BLE_INVALID_HANDLE;
         }
 
-        i32 hi = HexDigit(mac[offset]);
-        i32 lo = HexDigit(mac[offset + 1]);
+        i32 hi = CharToHexDigit(mac[offset]);
+        i32 lo = CharToHexDigit(mac[offset + 1]);
 
         if(hi < 0 || lo < 0)
         {
@@ -176,15 +187,94 @@ GetConnectionHandle(BLEDevice &central)
     return BLE_INVALID_HANDLE;
 }
 
+static b32
+plex_SetODR(u8 readsPerFrame)
+{
+    if(readsPerFrame == 0)
+    {
+        return false;
+    }
+
+    u32 requiredHz =
+        ((u32)readsPerFrame * 1000000UL +
+         BLE_SEND_INTERVAL_US - 1) / BLE_SEND_INTERVAL_US;
+
+    u8 accODR;
+    u8 gyroODR;
+    u16 selectedHz;
+
+    if(requiredHz <= 25)
+    {
+        selectedHz = 25;
+        accODR = BMI2_ACC_ODR_25HZ;
+        gyroODR = BMI2_GYR_ODR_25HZ;
+    }
+    else if(requiredHz <= 50)
+    {
+        selectedHz = 50;
+        accODR = BMI2_ACC_ODR_50HZ;
+        gyroODR = BMI2_GYR_ODR_50HZ;
+    }
+    else if(requiredHz <= 100)
+    {
+        selectedHz = 100;
+        accODR = BMI2_ACC_ODR_100HZ;
+        gyroODR = BMI2_GYR_ODR_100HZ;
+    }
+    else if(requiredHz <= 200)
+    {
+        selectedHz = 200;
+        accODR = BMI2_ACC_ODR_200HZ;
+        gyroODR = BMI2_GYR_ODR_200HZ;
+    }
+    else if(requiredHz <= 400)
+    {
+        selectedHz = 400;
+        accODR = BMI2_ACC_ODR_400HZ;
+        gyroODR = BMI2_GYR_ODR_400HZ;
+    }
+    else if(requiredHz <= 800)
+    {
+        selectedHz = 800;
+        accODR = BMI2_ACC_ODR_800HZ;
+        gyroODR = BMI2_GYR_ODR_800HZ;
+    }
+    else if(requiredHz <= 1600)
+    {
+        selectedHz = 1600;
+        accODR = BMI2_ACC_ODR_1600HZ;
+        gyroODR = BMI2_GYR_ODR_1600HZ;
+    }
+    else
+    {
+        return false;
+    }
+
+    i8 accResult = imu.setAccelODR(accODR);
+    i8 gyroResult = imu.setGyroODR(gyroODR);
+
+    if(accResult != BMI2_OK || gyroResult != BMI2_OK)
+    {
+        Serial.println("BMI270: ODR configuration failed");
+        return false;
+    }
+
+    Serial.print("BMI270 ODR: ");
+    Serial.print(selectedHz);
+    Serial.println(" Hz");
+
+    return true;
+}
+
 static void
 plex_ResetConnectionMtu()
 {
     plex.connectionHandle = BLE_INVALID_HANDLE;
-    plex.negotiatedMtu = BLE_DEFAULT_MTU;
-    plex.maxNotificationBytes = BLE_DEFAULT_MTU - 3;
+    plex.negotiatedMtu = 0;
+    plex.maxNotificationBytes = 0;
 }
 
-static void
+static b32
 plex_UpdateConnectionMtu()
 {
     if(plex.connectionHandle == BLE_INVALID_HANDLE)
@@ -192,7 +282,7 @@ plex_UpdateConnectionMtu()
         plex.connectionHandle = GetConnectionHandle(plex.bleCentral);
         if(plex.connectionHandle == BLE_INVALID_HANDLE)
         {
-            return;
+            return false;
         }
     }
 
@@ -201,12 +291,31 @@ plex_UpdateConnectionMtu()
     {
         currentMtu = BLE_DEFAULT_MTU;
     }
+    
+    /*NOTE(bartek): ograniczamy mtu do bezpiecznych wartosci dyktowanych przez BMI270 */
+    if(currentMtu > 247)
+    {
+        currentMtu = 247;
+    }
 
-    if(currentMtu != negotiatedMtu)
+    b32 result = false;
+    if(currentMtu != plex.negotiatedMtu)
     {
         plex.negotiatedMtu = currentMtu;
-        plex.maxNotificationBytes = BLE_DEFAULT_MTU - 3;
+        plex.maxNotificationBytes = currentMtu - 3;
+        result = true;
     }
+    return result;
+}
+
+void plex_ResetBuffer()
+{
+    plex.lastSendTimeUs = 0;
+
+    Wire.beginTransmission(BMI270_ADDR);
+    Wire.write(0x7E); // Adres rejestru komend BMI270 (CMD)
+    Wire.write(0xB0); // Komenda FIFO_FLUSH
+    Wire.endTransmission();
 }
 
 void setup()
@@ -222,7 +331,7 @@ void setup()
     {
         Serial.println("BLE: ok");
 
-        BLE.setLocalName("czujnik");
+        BLE.setLocalName("GIMU Device");
         BLE.setAdvertisedService(bleService);
         bleService.addCharacteristic(dataCharacteristic);
         bleService.addCharacteristic(rateCharacteristic);
@@ -233,10 +342,16 @@ void setup()
         if(result == BMI2_OK)
         {
             Serial.println("BMI270: ok");
-            plex.packet.refreshHz = 10;
+            plex.packet.readsPerFrame = 1;
+            if(plex_SetODR(plex.packet.readsPerFrame) == false)
+            {
+                Serial.println("nie mozna ustawic odr na 1");
+                while(1);
+            }
 
             /*WARNING(bartek): ten blok jest scisle ze soba samym zwiazany,
              * jakiekolwiek zmiany musza byc wprowadzane na caly ten blok */
+            success = true;
             {
                 u8 chosenAccRange = ACC_RANGE_4G;
                 Wire.beginTransmission(BMI270_ADDR);
@@ -254,7 +369,52 @@ void setup()
             }
             /**/
 
-            success = true;
+            /*SECTION(bartek): ustawiamy kolejke fifo dla pomiarow */
+            {
+                // Wylaczamy advanced power save.
+                // 0x02 = normal mode + FIFO self wake-up.
+                Wire.beginTransmission(BMI270_ADDR);
+                Wire.write(0x7C);
+                Wire.write(0x02);
+
+                if(Wire.endTransmission() == 0)
+                {
+                    delayMicroseconds(500);
+
+                    BMI270_FIFOConfig config = {};
+
+                    // Acc + Gyro, bez header mode.
+                    config.flags =
+                        BMI2_FIFO_ACC_EN |
+                        BMI2_FIFO_GYR_EN;
+
+                    // Bez dodatkowego downsamplingu.
+                    config.accelDownSample = BMI2_FIFO_DOWN_SAMPLE_1;
+                    config.gyroDownSample = BMI2_FIFO_DOWN_SAMPLE_1;
+
+                    // Filtrowane dane, zgodne z wybranym ODR.
+                    config.accelFilter = true;
+                    config.gyroFilter = true;
+
+                    config.selfWakeUp = false;
+
+                    // Nie uzywamy przerwania watermark.
+                    config.watermark = 1;
+
+                    if(imu.setFIFOConfig(config) != BMI2_OK)
+                    {
+                        success = false;
+                        Serial.println("FIFOConfig: blad");
+                    }
+
+                    plex_ResetBuffer();
+                }
+                else
+                {
+                    success = false;
+                    Serial.println("FIFO: blad");
+                }
+            }
         }
         else
         {
@@ -273,79 +433,125 @@ void setup()
     return;
 }
 
-void loop() {
+void loop()
+{
     BLE.poll();
     plex.bleCentral = BLE.central();
+
     if(plex.bleCentral.connected())
     {
-        plex_UpdateConnectionMtu();
+        b32 mtuChanged = plex_UpdateConnectionMtu();
+        u32 maxReads = 0;
+        if(plex.maxNotificationBytes >= sizeof(plex.packet.header))
+        {
+            maxReads = (plex.maxNotificationBytes - sizeof(plex.packet.header)) / sizeof(struct imu_data);
+        }
+
+        if(mtuChanged && plex.packet.readsPerFrame > maxReads)
+        {
+            if(maxReads > 0 && plex_SetODR(maxReads))
+            {
+                plex.packet.readsPerFrame = maxReads; 
+                plex_ResetBuffer();
+            }
+        }
 
         if(rateCharacteristic.written())
         {
             u8 newReadsPerFrame = 0;
             rateCharacteristic.readValue(&newReadsPerFrame, sizeof(newReadsPerFrame));
-            if(newReadsPerFrame > 0)
+            if(newReadsPerFrame > 0 && newReadsPerFrame <= maxReads && newReadsPerFrame <= ArrayCount(plex.packet.imuData))
             {
-                plex.packet.readsPerFrame = newReadsPerFrame;
+                if(plex_SetODR(newReadsPerFrame))
+                {
+                    plex.packet.readsPerFrame = newReadsPerFrame;
+                    plex_ResetBuffer();
+                }
             }
         }
 
-        u32 intervalUs = BLE_SEND_INTERVAL_US / plex.packet.readsPerFrame;
-        u32 timeNowUs = micros();
-        u32 elapsedSinceLastMeasure = (timeNowUs - plex.lastMeasureTimeUs);
-
-        if(elapsedSinceLastMeasure >= intervalUs)
+        if(!dataCharacteristic.subscribed())
         {
-            plex.lastMeasureTimeUs = timeNowUs;
-            Wire.beginTransmission(BMI270_ADDR);
-            /*NOTE(bartek): 
-             * 0x0c to adres poczatku rejestru, w ktorym przechowywane sa
-             * wyniki pomiarow */
-#define DATA_START_ADDR 0x0c
-            Wire.write(DATA_START_ADDR); 
-            /**/
+            plex.lastSendTimeUs = 0;
+            return;
+        }
 
-            Wire.endTransmission(false);
-
-            /*NOTE(bartek): 12 bajtow, bo po 2 bajty na 6 osi */
-            u32 bytesToWrite = sizeof(plex.packet.imuData);
-            Wire.requestFrom(BMI270_ADDR, (u8)bytesToWrite);
-            /**/
-
-            u32 bytesWritten = 0;
-            u8 *imuPointer = (u8 *)&plex.packet.imuData + plex.imuDataCursor;
-            plex.imuDataCursor++;
-            while (Wire.available() && bytesWritten < bytesToWrite)
-            {
-                imuPointer[bytesWritten++] = Wire.read();
-            }
-
-            plex.packet.timestampUs = micros();
-
-#if 0
-            char buf[128];
-            snprintf(buf, sizeof(buf),
-                    "akcelerometr: %d,%d,%d\nżyroskop: %d,%d,%d\nlastMeasure: %u\n",
-                    plex.packet.imuData.accelX,
-                    plex.packet.imuData.accelY,
-                    plex.packet.imuData.accelZ,
-                    plex.packet.imuData.gyroX,
-                    plex.packet.imuData.gyroY,
-                    plex.packet.imuData.gyroZ,
-                    plex.lastMeasureTimeUs);
-
-            Serial.print(buf);
-#endif
+        u32 timeNowUs = micros();
+        if(plex.lastSendTimeUs == 0)
+        {
+            plex_ResetBuffer();
+            plex.lastSendTimeUs = timeNowUs;
+            return;
         }
         u32 elapsedSinceLastSend = timeNowUs - plex.lastSendTimeUs;
+
         if(elapsedSinceLastSend >= BLE_SEND_INTERVAL_US)
         {
-            plex.lastSendTimeUs = timeNowUs;
-            dataCharacteristic.writeValue((u8 *)&plex.packet, sizeof(plex.packet));
+            u32 bytesToRead = plex.packet.readsPerFrame * sizeof(struct imu_data);
+            u16 fifoBytes = 0;
+
+            if(imu.getFIFOLengthBytes(&fifoBytes) != BMI2_OK || fifoBytes < bytesToRead)
+            {
+                return;
+            }
+
+            Wire.beginTransmission(BMI270_ADDR);
+
+#define BMI270_FIFO_DATA_ADDR 0x26
+            Wire.write(BMI270_FIFO_DATA_ADDR);
+
+            if(Wire.endTransmission(false) == 0)
+            {
+                plex.packet.timestampUs = micros();
+                u32 readCount = 0;
+                for(u32 readIdx = 0; readIdx < plex.packet.readsPerFrame; ++readIdx)
+                {
+                    u32 bytesToRead = sizeof(struct imu_data);
+                    u32 bytesRead = Wire.requestFrom(BMI270_ADDR, (size_t)bytesToRead);
+                    if(bytesRead == bytesToRead)
+                    {
+                        u32 bytesToWrite = bytesToRead;
+                        u32 bytesWritten = 0;
+                        /*NOTE(bartek): zapisujemy pod kursor*/
+                        u8 *imuPointer = (u8 *)(plex.packet.imuData + readIdx);
+
+                        while(Wire.available() && bytesWritten < bytesToWrite)
+                        {
+                            imuPointer[bytesWritten++] = Wire.read();
+                        }
+                        
+                        if(bytesWritten == bytesToWrite)
+                        {
+                            ++readCount;
+                        }
+                    }
+                }
+
+                if(readCount != plex.packet.readsPerFrame)
+                {
+                    Serial.println("FIFO: niepelny odczyt");
+                    plex_ResetBuffer();
+                    plex.lastSendTimeUs = micros();
+                    return;
+                }
+
+                u32 packetSize = sizeof(plex.packet.header) + readCount * sizeof(struct imu_data);
+                assert(packetSize <= sizeof(plex.packet));
+                assert(packetSize <= plex.maxNotificationBytes);
+
+                i32 characteristicBytesWritten = dataCharacteristic.writeValue((u8 *)&plex.packet, packetSize);
+                if(characteristicBytesWritten != (i32)packetSize)
+                {
+                    /*TODO(bartek): jakis blad tutaj */
+                }
+                plex_ResetBuffer();
+                plex.lastSendTimeUs = micros();
+            }
         }
     }
     else
     {
+        plex.lastSendTimeUs = 0;
         if(plex.connectionHandle != BLE_INVALID_HANDLE)
         {
             plex_ResetConnectionMtu();
