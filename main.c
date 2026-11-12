@@ -52,6 +52,16 @@ struct __attribute__((packed)) imu_data
     i16 accelZ;
 };
 
+#define _HEADER_CONT\
+    u32 timestampUs;\
+    u8 readsPerFrame;\
+    ranges_t sensorRanges;\
+
+struct __attribute__((packed)) data_header
+{
+    _HEADER_CONT
+};
+
 #define BLE_SEND_INTERVAL_US 15000
 struct __attribute__((packed)) data_packet
 {
@@ -59,17 +69,15 @@ struct __attribute__((packed)) data_packet
     {
         struct __attribute__((packed))
         {
-            u32 timestampUs;
-            u8 readsPerFrame;
-            ranges_t sensorRanges;
+            _HEADER_CONT
         };
-        header;
+        struct data_header header;
     };
     struct imu_data imuData[32];
 };
 
 static_assert(
-        sizeof(struct data_packet) ==  4 + 1 + 1 + 32 * sizeof(struct imu_data)
+        sizeof(struct data_packet) ==  4 + 1 + 1 + 32 * sizeof(struct imu_data),
         "Nieprawidlowy rozmiar struct data_packet");
 
 static_assert(
@@ -112,8 +120,7 @@ BLECharacteristic rateCharacteristic(
 
 #define SecondsToMicro(s) ((s) * 1000000)
 
-static i32
-CharToHexDigit(char c)
+i32 CharToHexDigit(char c)
 {
     i32 result = -1;
     if(c >= '0' && c <= '9')
@@ -132,8 +139,7 @@ CharToHexDigit(char c)
     return result;
 }
 
-static u16
-GetConnectionHandle(BLEDevice &central)
+u16 GetConnectionHandle(BLEDevice &central)
 {
     String mac = central.address();
 
@@ -187,8 +193,7 @@ GetConnectionHandle(BLEDevice &central)
     return BLE_INVALID_HANDLE;
 }
 
-static b32
-plex_SetODR(u8 readsPerFrame)
+b32 plex_SetODR(u8 readsPerFrame)
 {
     if(readsPerFrame == 0)
     {
@@ -266,16 +271,14 @@ plex_SetODR(u8 readsPerFrame)
     return true;
 }
 
-static void
-plex_ResetConnectionMtu()
+void plex_ResetConnectionMtu()
 {
     plex.connectionHandle = BLE_INVALID_HANDLE;
     plex.negotiatedMtu = 0;
     plex.maxNotificationBytes = 0;
 }
 
-static b32
-plex_UpdateConnectionMtu()
+b32 plex_UpdateConnectionMtu()
 {
     if(plex.connectionHandle == BLE_INVALID_HANDLE)
     {
@@ -318,12 +321,21 @@ void plex_ResetBuffer()
     Wire.endTransmission();
 }
 
+void plex_Setup()
+{
+}
+
 void setup()
 {
     Serial.begin(115200);
     Wire.begin(); 
     Wire.setClock(400000);
 
+#define SWITCH_PIN 1
+#define BUTTON_PIN 2
+    pinMode(SWITCH_PIN, INPUT_PULLUP);
+
+    plex = (struct plex){0};
     plex_ResetConnectionMtu();
 
     b32 success = false;
@@ -428,18 +440,46 @@ void setup()
 
     if(success == false)
     {
+        Serial.println("blad w setupie");
         while(1);
     }
+
     return;
 }
 
 void loop()
 {
+#define IsSwitchOff() (digitalRead(SWITCH_PIN) == LOW)
+    b32 deepSleep = IsSwitchOff();
+    if(deepSleep)
+    {
+        Serial.println("idziemy w kime");
+        Wire.beginTransmission(BMI270_ADDR);
+#define PWR_CTRL_ADDR 0x7D
+        Wire.write(PWR_CTRL_ADDR);
+        Wire.write(0x00);
+        Wire.endTransmission();
+
+        BLE.end();
+
+        while(IsSwitchOff()) 
+        {
+            delay(1000);
+        }
+
+        /*NOTE(bartek): tutaj wybudzamy, bo while sie skonczyl.
+         * funkcja NVIC_SystemReset() totalnie resetuje uklad,
+         * co sprawia ze setup() wykona sie ponownie*/
+        NVIC_SystemReset();
+        return;
+    }
+
     BLE.poll();
     plex.bleCentral = BLE.central();
 
     if(plex.bleCentral.connected())
     {
+        Serial.println("dziala bt");
         b32 mtuChanged = plex_UpdateConnectionMtu();
         u32 maxReads = 0;
         if(plex.maxNotificationBytes >= sizeof(plex.packet.header))
@@ -487,7 +527,7 @@ void loop()
 
         if(elapsedSinceLastSend >= BLE_SEND_INTERVAL_US)
         {
-            u32 bytesToRead = plex.packet.readsPerFrame * sizeof(struct imu_data);
+            u32 bytesToRead = sizeof(struct imu_data) * plex.packet.readsPerFrame;
             u16 fifoBytes = 0;
 
             if(imu.getFIFOLengthBytes(&fifoBytes) != BMI2_OK || fifoBytes < bytesToRead)
@@ -503,54 +543,50 @@ void loop()
             if(Wire.endTransmission(false) == 0)
             {
                 plex.packet.timestampUs = micros();
-                u32 readCount = 0;
-                for(u32 readIdx = 0; readIdx < plex.packet.readsPerFrame; ++readIdx)
-                {
-                    u32 bytesToRead = sizeof(struct imu_data);
-                    u32 bytesRead = Wire.requestFrom(BMI270_ADDR, (size_t)bytesToRead);
-                    if(bytesRead == bytesToRead)
-                    {
-                        u32 bytesToWrite = bytesToRead;
-                        u32 bytesWritten = 0;
-                        /*NOTE(bartek): zapisujemy pod kursor*/
-                        u8 *imuPointer = (u8 *)(plex.packet.imuData + readIdx);
+                u32 bytesRead = Wire.requestFrom(BMI270_ADDR, (size_t)bytesToRead);
 
-                        while(Wire.available() && bytesWritten < bytesToWrite)
+                if(bytesRead == bytesToRead)
+                {
+                    u32 bytesToWrite = bytesToRead;
+                    u32 bytesWritten = 0;
+                    /*NOTE(bartek): zapisujemy pod kursor*/
+                    u8 *imuPointer = (u8 *)(plex.packet.imuData);
+
+                    while(Wire.available() && bytesWritten < bytesToWrite)
+                    {
+                        imuPointer[bytesWritten++] = Wire.read();
+                    }
+                    
+                    if(bytesWritten == bytesToWrite)
+                    {
+                        u32 packetSize = sizeof(plex.packet.header) + bytesWritten;
+                        assert(packetSize <= sizeof(plex.packet));
+                        assert(packetSize <= plex.maxNotificationBytes);
+
+                        i32 characteristicBytesWritten = dataCharacteristic.writeValue((u8 *)&plex.packet, packetSize);
+                        if(characteristicBytesWritten != (i32)packetSize)
                         {
-                            imuPointer[bytesWritten++] = Wire.read();
-                        }
-                        
-                        if(bytesWritten == bytesToWrite)
-                        {
-                            ++readCount;
+                            /*TODO(bartek): jakis blad tutaj */
                         }
                     }
+                    else
+                    {
+                        Serial.println("FIFO: niepelny odczyt");
+                    }
                 }
-
-                if(readCount != plex.packet.readsPerFrame)
+                else
                 {
-                    Serial.println("FIFO: niepelny odczyt");
-                    plex_ResetBuffer();
-                    plex.lastSendTimeUs = micros();
-                    return;
+                    Serial.println("FIFO: niepelny odczyt z magistrali I2C");
                 }
 
-                u32 packetSize = sizeof(plex.packet.header) + readCount * sizeof(struct imu_data);
-                assert(packetSize <= sizeof(plex.packet));
-                assert(packetSize <= plex.maxNotificationBytes);
-
-                i32 characteristicBytesWritten = dataCharacteristic.writeValue((u8 *)&plex.packet, packetSize);
-                if(characteristicBytesWritten != (i32)packetSize)
-                {
-                    /*TODO(bartek): jakis blad tutaj */
-                }
                 plex_ResetBuffer();
-                plex.lastSendTimeUs = micros();
+                plex.lastSendTimeUs += BLE_SEND_INTERVAL_US;
             }
         }
     }
     else
     {
+        Serial.println("nie dziala bt");
         plex.lastSendTimeUs = 0;
         if(plex.connectionHandle != BLE_INVALID_HANDLE)
         {
