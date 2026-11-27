@@ -1,0 +1,217 @@
+Cześć Bartek,
+
+zebrałem rzeczy dotyczące Twojej części (firmware modułu i BLE w aplikacji), które wyszły przy testach ekranu treningu. Najpierw jedna sprawa pilna, potem nowa funkcja, o którą prosimy, a na końcu uwagi do firmware. Wszędzie podaję konkretne przykłady, ale to propozycje: jeśli masz lepszy pomysł, napisz.
+
+======================================================================
+1. PILNE: aplikacja nie znajduje modułów bez uprawnienia do lokalizacji
+======================================================================
+
+Objaw: w nRF Connect moduły są widoczne, w aplikacji lista jest pusta. Po ręcznym nadaniu aplikacji
+uprawnienia "Lokalizacja (dokładna)" i włączeniu lokalizacji w telefonie skanowanie zaczyna działać.
+
+Przyczyna: commit ed4f296 ("test nowego formatu wysyłu...") zmienił AndroidManifest.xml:
+  - usunął android:usesPermissionFlags="neverForLocation" z BLUETOOTH_SCAN,
+  - zdjął android:maxSdkVersion="30" z ACCESS_FINE_LOCATION.
+Bez neverForLocation Android 12+ traktuje skanowanie BLE jako ustalanie lokalizacji i bez zgody na
+lokalizację po cichu nie zwraca żadnych wyników. Ekran Urządzeń prosi tylko o BLUETOOTH_SCAN
+i BLUETOOTH_CONNECT, więc u zwykłego użytkownika nic się nie znajdzie.
+
+Prośba: jeśli ta zmiana nie była potrzebna do Twoich testów, przywróć poprzednie wpisy:
+
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+
+(Jedyny koszt neverForLocation: Android odfiltrowuje beacony. Nie używamy ich.)
+Jeśli wolisz, mogę zrobić to jako mały PR.
+
+======================================================================
+2. NOWA FUNKCJA: identyfikacja modułu przyciskiem
+======================================================================
+
+Po co: gdy połączone są dwa moduły, a ćwiczenie wymaga jednego (albo przy symetrii trzeba wiedzieć,
+który jest LEWY, a który PRAWY), aplikacja nie ma jak ustalić, który moduł jest który.
+Docelowo ekran przed serią powie: "Naciśnij przycisk na module, którego chcesz użyć"
+albo "Naciśnij przycisk na module po LEWEJ stronie sztangi".
+
+W firmware jest już zdefiniowany BUTTON_PIN 2, ale nie jest odczytywany ani wysyłany przez BLE.
+
+2a. Firmware: nowa charakterystyka z licznikiem naciśnięć
+
+  - UUID: 7A200003-2A1B-4C3D-8E5F-123456789ABC (ta sama usługa co dane)
+  - właściwości: Read + Notify
+  - wartość: 1 bajt, licznik naciśnięć (0..255, zawija się)
+    Licznik zamiast 0/1, bo dwa szybkie naciśnięcia nie zleją się w jedno i aplikacja
+    widzi każde naciśnięcie jako zmianę wartości.
+  - przycisk aktywny stanem niskim (INPUT_PULLUP), debounce ok. 30 ms,
+    zdarzenie wysyłane przy wciśnięciu, nie przy puszczeniu.
+
+  Przykład (do dopasowania do Twojego stylu):
+
+    const char* BUTTON_UUID = "7A200003-2A1B-4C3D-8E5F-123456789ABC";
+    BLECharacteristic buttonCharacteristic(BUTTON_UUID, BLERead | BLENotify, 1);
+
+    // setup(), obok pozostałych charakterystyk:
+    pinMode(BUTTON_PIN, INPUT_PULLUP);
+    bleService.addCharacteristic(buttonCharacteristic);
+    u8 zero = 0;
+    buttonCharacteristic.writeValue(&zero, 1);
+
+    // stan w struct plex:
+    u8  buttonPresses;
+    b32 buttonWasDown;
+    u32 buttonChangedMs;
+
+    // loop(), gdy plex.bleCentral.connected():
+    b32 buttonDown = digitalRead(BUTTON_PIN) == LOW;
+    u32 nowMs = millis();
+    if(buttonDown != plex.buttonWasDown && nowMs - plex.buttonChangedMs >= 30)
+    {
+        plex.buttonWasDown = buttonDown;
+        plex.buttonChangedMs = nowMs;
+        if(buttonDown)
+        {
+            plex.buttonPresses++;
+            buttonCharacteristic.writeValue(&plex.buttonPresses, 1);
+        }
+    }
+
+  Uwaga: przycisk nie może blokować wysyłania danych (bez delay()).
+
+2b. Aplikacja (BleSensorManager / IBleSensorManager)
+
+  - po zapisaniu CCCD dla DATA włączyć powiadomienia także dla BUTTON
+    (Android wykonuje jedną operację GATT naraz, więc kolejna operacja dopiero
+    w onDescriptorWrite poprzedniej),
+  - wystawić w interfejsie np.:
+
+        /** Emits the id of a module whenever its button is pressed. */
+        val buttonPressesFlow: SharedFlow<String>
+
+    i w onCharacteristicChanged dla BUTTON_UUID robić tryEmit(gatt.device.address).
+
+  Resztę (ekran wyboru modułu, przypisanie lewy/prawy) zrobię po stronie UI.
+
+2c. Opcjonalnie (miłe, nie pilne): odwrotny kierunek, czyli "mrugnij"
+
+  - charakterystyka IDENTIFY 7A200004-...: Write, 1 bajt (liczba mignięć),
+  - po zapisie moduł miga diodą (XIAO ma LED RGB), np. 3 razy na niebiesko.
+  Aplikacja może wtedy przy liście urządzeń mieć przycisk "Pokaż, który to".
+
+======================================================================
+3. UWAGI DO FIRMWARE (przesyłanie danych)
+======================================================================
+
+3a. Gubione próbki i niedokładne czasy (najważniejsze z tej sekcji)
+
+  Teraz co 15 ms (BLE_SEND_INTERVAL_US) firmware czyta readsPerFrame próbek z FIFO, a potem
+  plex_ResetBuffer() robi FIFO_FLUSH. Przy readsPerFrame = 1 i ODR 100 Hz w FIFO są zwykle
+  1–2 próbki: czytana jest NAJSTARSZA, reszta jest wyrzucana. Skutki:
+    - realnie ok. 66 próbek/s w nierównych odstępach,
+    - timestampUs w nagłówku to chwila odczytu, a odczytana próbka może być do ok. 10 ms starsza.
+  Aplikacja zakłada, że ostatnia próbka w ramce ma czas z nagłówka, a poprzednie są co 1/ODR.
+  Przy obecnym schemacie to nie jest prawda, a detektor faz i całkowanie prędkości są na czasy wrażliwe.
+
+  Propozycja:
+    - stałe ODR, np. 100 Hz, niezależne od readsPerFrame,
+    - bez FIFO_FLUSH po każdej ramce (flush tylko po połączeniu i przy przepełnieniu),
+    - w każdej ramce wysyłać WSZYSTKIE pełne próbki z FIFO:
+          n = min(fifoBytes / 12, maxReads, 32)
+      i wpisywać n do nagłówka jako readsPerFrame (zmienna liczba w każdej ramce),
+    - timestampUs = czas odczytu FIFO (po opróżnieniu FIFO najnowsza próbka ma < 10 ms,
+      więc to dobre przybliżenie czasu OSTATNIEJ próbki, tak jak zakłada aplikacja).
+  Wtedy aplikacja dostaje każdą próbkę, w równych odstępach 10 ms.
+  Po stronie aplikacji trzeba by tylko brać ODR jako stałe 100 Hz zamiast liczyć go z readsPerFrame.
+  Jeśli wolisz zachować zmienne ODR, dodaj je do nagłówka (np. 1 bajt kodu ODR).
+
+3b. Aplikacja nigdy nie wywołuje setReadsPerFrame
+
+  Charakterystyka RATE (7A200002) nie jest nigdzie używana, więc moduł zostaje przy readsPerFrame = 1.
+  Przy propozycji 3a RATE można usunąć albo zostawić jako "maksymalna liczba próbek w ramce".
+
+3c. Pakiet ogłoszeniowy przekracza 31 bajtów
+
+  Flagi (3 B) + 128-bitowy UUID usługi (18 B) + nazwa "GIMU Device" (13 B) = 34 B > 31 B.
+  Biblioteka skraca wtedy nazwę albo przenosi ją do odpowiedzi na skanowanie, więc w aplikacji
+  moduł może pojawić się bez nazwy. Propozycja: krótsza nazwa z końcówką adresu, która
+  od razu pomaga je rozróżnić, np. "GIMU-3FA1" (11 B: 3 + 18 + 11 = 32, nadal za dużo),
+  więc najlepiej "GIMU" w pakiecie ogłoszeniowym, a pełną nazwę w odpowiedzi na skanowanie.
+  UUID musi zostać w pakiecie ogłoszeniowym, bo aplikacja filtruje skanowanie właśnie po nim.
+
+3d. Serial.println w każdym obiegu loop()
+
+  "dziala bt" / "nie dziala bt" drukuje się w każdym obiegu pętli. Przy zapchanym buforze USB
+  może to spowalniać pętlę i rozjeżdżać odstępy między ramkami. Propozycja: usunąć albo drukować
+  tylko przy zmianie stanu połączenia.
+
+3e. #define true 1 / #define false 0
+
+  Nadpisywanie słów kluczowych C++ może dać trudne do znalezienia błędy w bibliotekach dołączanych
+  po tych definicjach. Proponuję je usunąć (b32 i tak przyjmie true/false z C++).
+
+3f. Uśpienie modułu przełącznikiem
+
+  Przed uśpieniem firmware robi BLE.end(). To wyłącza radio, ale nie zamyka połączenia, więc telefon
+  dowiaduje się o rozłączeniu dopiero po upływie limitu nadzoru połączenia (kilka–kilkanaście sekund)
+  i przez ten czas pokazuje moduł jako połączony, tylko bez danych.
+  Propozycja: przed BLE.end() rozłączyć się jawnie, wtedy telefon wie o tym od razu:
+
+      if(plex.bleCentral.connected())
+      {
+          plex.bleCentral.disconnect();
+          delay(100);
+      }
+      BLE.end();
+
+  Opcjonalnie: przed rozłączeniem wysłać krótkie powiadomienie "idę spać" (np. w charakterystyce
+  przycisku wartość 0xFF albo osobna charakterystyka stanu), żeby aplikacja mogła napisać
+  "moduł uśpiony" zamiast "połączenie zerwane".
+
+  Uwaga dla wiedzy: po wybudzeniu NVIC_SystemReset() zeruje micros(), więc czas modułu zaczyna się od
+  zera. Aplikacja (sesja treningu) już to obsługuje: po przerwie resetuje moduły analizy.
+
+3g. Licznik ramek (niski priorytet)
+
+  Ekran Urządzeń szacował "utracone %" z odstępów między znacznikami czasu, ale bez numerów ramek nie
+  da się odróżnić pakietu zgubionego przez Bluetooth od ramki, której moduł nie wysłał. Na razie
+  usunęliśmy ten wskaźnik. Jeśli kiedyś będzie potrzebny: 1–2 bajty licznika ramek w nagłówku.
+
+======================================================================
+4. APLIKACJA: AUTOMATYCZNE PONOWNE ŁĄCZENIE
+======================================================================
+
+Teraz po zerwaniu połączenia (zasięg, uśpienie, restart modułu) BleSensorManager tylko ustawia stan
+DISCONNECTED i trzeba ręcznie połączyć się w Urządzeniach albo przyciskiem "Połącz ponownie" w treningu.
+
+Propozycja (zmiana tylko w BleSensorManager):
+  - zapamiętać, które moduły użytkownik połączył i nie rozłączył sam (disconnect / disconnectAll),
+  - po nieoczekiwanym rozłączeniu (onConnectionStateChange z STATE_DISCONNECTED, gdy rozłączenia nie
+    zlecił użytkownik) ustawić stan CONNECTING i połączyć ponownie:
+
+        device.connectGatt(context, /* autoConnect = */ true, gattCallback, BluetoothDevice.TRANSPORT_LE)
+
+    autoConnect = true sprawia, że Android sam czeka, aż moduł znów zacznie się ogłaszać
+    (np. po wybudzeniu), bez naszych pętli i limitów czasu,
+  - po połączeniu ta sama ścieżka co teraz (discoverServices, MTU, CCCD).
+Aplikacja (trening) nie wymaga przy tym zmian: po powrocie danych sama resetuje i kalibruje analizę.
+
+======================================================================
+5. DROBIAZG W APLIKACJI
+======================================================================
+
+BleSensorManager używa przestarzałych API (connectGatt bez transportu, characteristic.value,
+writeCharacteristic/writeDescriptor w starej wersji). Mamy minSdk 35, więc można przejść na wersje
+z API 33 (writeCharacteristic(characteristic, value, writeType), writeDescriptor(descriptor, value),
+connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)). Nie pilne, tylko ostrzeżenia
+przy kompilacji.
+
+======================================================================
+
+Kolejność, którą proponuję: 1 (manifest), potem 3a (próbki i czasy) i 3f (uśpienie), potem 4 (ponowne łączenie) i 2 (przycisk).
+Daj znać, co z tego bierzesz i w jakim terminie, żebym dopasował ekran wyboru modułu.
+
+Wojtek

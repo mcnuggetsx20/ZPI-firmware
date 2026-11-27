@@ -42,6 +42,9 @@ const uint8_t BMI270_ADDR = 0x68;
 
 typedef u8 ranges_t;
 
+#define bk_Max(a, b) ((a) > (b) ? (a) : (b))
+#define bk_Min(a, b) ((a) < (b) ? (a) : (b))
+
 struct __attribute__((packed)) imu_data
 {
     i16 gyroX;
@@ -89,6 +92,7 @@ struct plex
     struct data_packet packet;
     u32 lastSendTimeUs;
 
+    u8 userReadsPerFrame;
     u16 connectionHandle;
     u16 negotiatedMtu;
     u16 maxNotificationBytes;
@@ -325,6 +329,8 @@ void plex_Setup()
 {
 }
 
+#define BMI270_FIFO_DATA_ADDR 0x26
+
 void setup()
 {
     Serial.begin(115200);
@@ -343,7 +349,7 @@ void setup()
     {
         Serial.println("BLE: ok");
 
-        BLE.setLocalName("GIMU Device");
+        BLE.setLocalName("GIMU");
         BLE.setAdvertisedService(bleService);
         bleService.addCharacteristic(dataCharacteristic);
         bleService.addCharacteristic(rateCharacteristic);
@@ -355,7 +361,7 @@ void setup()
         {
             Serial.println("BMI270: ok");
             plex.packet.readsPerFrame = 1;
-            if(plex_SetODR(plex.packet.readsPerFrame) == false)
+            if(plex_SetODR(plex.readsPerFrame) == false)
             {
                 Serial.println("nie mozna ustawic odr na 1");
                 while(1);
@@ -419,7 +425,7 @@ void setup()
                         Serial.println("FIFOConfig: blad");
                     }
 
-                    plex_ResetBuffer();
+                    // plex_ResetBuffer();
                 }
                 else
                 {
@@ -460,6 +466,11 @@ void loop()
         Wire.write(0x00);
         Wire.endTransmission();
 
+        if(plex.bleCentral.connected())
+        {
+            plex.bleCentral.disconnect();
+            delay(100);
+        }
         BLE.end();
 
         while(IsSwitchOff()) 
@@ -487,11 +498,11 @@ void loop()
             maxReads = (plex.maxNotificationBytes - sizeof(plex.packet.header)) / sizeof(struct imu_data);
         }
 
-        if(mtuChanged && plex.packet.readsPerFrame > maxReads)
+        if(mtuChanged && plex.userReadsPerFrame > maxReads)
         {
             if(maxReads > 0 && plex_SetODR(maxReads))
             {
-                plex.packet.readsPerFrame = maxReads; 
+                plex.userReadsPerFrame = maxReads; 
                 plex_ResetBuffer();
             }
         }
@@ -504,7 +515,7 @@ void loop()
             {
                 if(plex_SetODR(newReadsPerFrame))
                 {
-                    plex.packet.readsPerFrame = newReadsPerFrame;
+                    plex.userReadsPerFrame = newReadsPerFrame;
                     plex_ResetBuffer();
                 }
             }
@@ -524,63 +535,72 @@ void loop()
             return;
         }
         u32 elapsedSinceLastSend = timeNowUs - plex.lastSendTimeUs;
-
         if(elapsedSinceLastSend >= BLE_SEND_INTERVAL_US)
         {
-            u32 bytesToRead = sizeof(struct imu_data) * plex.packet.readsPerFrame;
             u16 fifoBytes = 0;
+            u32 sampleSize = sizeof(struct imu_data);
 
-            if(imu.getFIFOLengthBytes(&fifoBytes) != BMI2_OK || fifoBytes < bytesToRead)
+            if(maxReads > 0 && imu.getFIFOLengthBytes(&fifoBytes) == BMI2_OK && fifoBytes >= sampleSize)
             {
-                return;
-            }
+                u32 maxPacketBytes = bk_Min(maxReads * sampleSize, (u32)sizeof(plex.packet.imuData));
+                u32 clampedBytes = bk_Min((u32)fifoBytes, maxPacketBytes);
+                u32 bytesToWrite = (clampedBytes / sampleSize) * sampleSize;
 
-            Wire.beginTransmission(BMI270_ADDR);
-
-#define BMI270_FIFO_DATA_ADDR 0x26
-            Wire.write(BMI270_FIFO_DATA_ADDR);
-
-            if(Wire.endTransmission(false) == 0)
-            {
-                plex.packet.timestampUs = micros();
-                u32 bytesRead = Wire.requestFrom(BMI270_ADDR, (size_t)bytesToRead);
-
-                if(bytesRead == bytesToRead)
+                if(bytesToWrite > 0)
                 {
-                    u32 bytesToWrite = bytesToRead;
-                    u32 bytesWritten = 0;
-                    /*NOTE(bartek): zapisujemy pod kursor*/
-                    u8 *imuPointer = (u8 *)(plex.packet.imuData);
+                    Wire.beginTransmission(BMI270_ADDR);
+                    Wire.write(BMI270_FIFO_DATA_ADDR);
 
-                    while(Wire.available() && bytesWritten < bytesToWrite)
+                    if(Wire.endTransmission(false) == 0)
                     {
-                        imuPointer[bytesWritten++] = Wire.read();
-                    }
-                    
-                    if(bytesWritten == bytesToWrite)
-                    {
-                        u32 packetSize = sizeof(plex.packet.header) + bytesWritten;
-                        assert(packetSize <= sizeof(plex.packet));
-                        assert(packetSize <= plex.maxNotificationBytes);
+                        plex.packet.timestampUs = micros();
+                        u32 bytesRead = Wire.requestFrom(BMI270_ADDR, (size_t)bytesToWrite);
 
-                        i32 characteristicBytesWritten = dataCharacteristic.writeValue((u8 *)&plex.packet, packetSize);
-                        if(characteristicBytesWritten != (i32)packetSize)
+                        u8 *imuPointer = (u8 *)(plex.packet.imuData);
+                        u32 bytesWritten = 0;
+
+                        while(Wire.available() && bytesWritten < bytesRead && bytesWritten < bytesToWrite)
                         {
-                            /*TODO(bartek): jakis blad tutaj */
+                            imuPointer[bytesWritten++] = Wire.read();
+                        }
+
+                        if(bytesWritten % sampleSize != 0)
+                        {
+                            Serial.println("FIFO: rozjazd ramki, reset kolejki");
+                            plex_ResetBuffer();
+                            plex.lastSendTimeUs = timeNowUs;
+                        }
+                        else
+                        {
+                            if(bytesWritten >= sampleSize)
+                            {
+                                u32 writtenSampleCount = bytesWritten / sampleSize;
+                                plex.packet.readsPerFrame = (u8)writtenSampleCount;
+                                u32 packetSize = sizeof(plex.packet.header) + bytesWritten;
+                                assert(packetSize <= sizeof(plex.packet));
+                                assert(packetSize <= plex.maxNotificationBytes);
+
+                                i32 characteristicBytesWritten = dataCharacteristic.writeValue((u8 *)&plex.packet, packetSize);
+                                if(characteristicBytesWritten != (i32)packetSize)
+                                {
+                                }
+                            }
+                            else
+                            {
+                                Serial.println("FIFO: niepelny odczyt");
+                            }
+
+                            if(timeNowUs - plex.lastSendTimeUs >= 2 * BLE_SEND_INTERVAL_US)
+                            {
+                                plex.lastSendTimeUs = timeNowUs;
+                            }
+                            else
+                            {
+                                plex.lastSendTimeUs += BLE_SEND_INTERVAL_US;
+                            }
                         }
                     }
-                    else
-                    {
-                        Serial.println("FIFO: niepelny odczyt");
-                    }
                 }
-                else
-                {
-                    Serial.println("FIFO: niepelny odczyt z magistrali I2C");
-                }
-
-                plex_ResetBuffer();
-                plex.lastSendTimeUs += BLE_SEND_INTERVAL_US;
             }
         }
     }
