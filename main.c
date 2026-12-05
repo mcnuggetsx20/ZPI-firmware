@@ -63,6 +63,17 @@ struct __attribute__((packed)) data_header
 };
 
 #define BLE_SEND_INTERVAL_US 15000
+
+/*NOTE: FIFO BMI270 ma 2 KB, czyli ok. 170 probek akcelerometru i zyroskopu. Gdy jest go tyle,
+ * lacze stoi juz zbyt dlugo: czyscimy FIFO i liczymy probki jako utracone, zamiast czekac,
+ * az czujnik zacznie nadpisywac najstarsze. */
+#define FIFO_OVERFLOW_GUARD_BYTES 1800
+
+/*NOTE: licznik czasu czujnika: 24 bity, krok 39,0625 us. Probki trafiaja do FIFO na granicach
+ * jego slotow, przy 200 Hz co 128 krokow. */
+#define SENSORTIME_ADDR 0x18
+#define SENSORTIME_TICKS_PER_SECOND 25600
+
 struct __attribute__((packed)) data_packet
 {
     union
@@ -84,16 +95,35 @@ static_assert(
         sizeof(struct imu_data) == 12,
         "Nieprawidlowy rozmiar struct imu_data");
 
+/*NOTE: liczniki z ostatniej sekundy, wypisywane raz na sekunde, gdy port szeregowy jest otwarty */
+struct plex_stats
+{
+    u32 frames;
+    u32 samples;
+    u32 catchUpFrames;
+    u32 maxWaitingSamples;
+    u32 maxSendUs;
+    u32 lostSamples;
+    u32 failedSends;
+    u32 i2cErrors;
+    u32 sinceUs;
+};
+
 struct plex
 {
     struct data_packet packet;
     u32 lastSendTimeUs;
+    u32 samplePeriodUs;
+    u32 sampleTicks;
 
     u16 connectionHandle;
     u16 negotiatedMtu;
     u16 maxNotificationBytes;
 
     BLEDevice bleCentral;
+    b32 connected;
+
+    struct plex_stats stats;
 };
 
 struct plex plex = {0};
@@ -263,6 +293,8 @@ b32 plex_SetODR(u8 readsPerFrame)
         Serial.println("BMI270: ODR configuration failed");
         return false;
     }
+    plex.samplePeriodUs = 1000000UL / selectedHz;
+    plex.sampleTicks = SENSORTIME_TICKS_PER_SECOND / selectedHz;
 
     Serial.print("BMI270 ODR: ");
     Serial.print(selectedHz);
@@ -325,6 +357,108 @@ void plex_Setup()
 {
 }
 
+b32 plex_ReadSensorTime(u32 *sensorTime)
+{
+    Wire.beginTransmission(BMI270_ADDR);
+    Wire.write(SENSORTIME_ADDR);
+    if(Wire.endTransmission(false) != 0 || Wire.requestFrom(BMI270_ADDR, (size_t)3) != 3)
+    {
+        return false;
+    }
+
+    u32 low = Wire.read();
+    u32 middle = Wire.read();
+    u32 high = Wire.read();
+    *sensorTime = low | (middle << 8) | (high << 16);
+    return true;
+}
+
+/*NOTE: czas najnowszej probki w FIFO w zegarze micros(). Jej wiek to reszta z dzielenia licznika czasu
+ * czujnika przez slot probki. Dlugosc FIFO czytamy miedzy dwoma odczytami licznika: gdy w tym czasie
+ * przyszla nowa probka, zwracamy false i sprawdzamy jeszcze raz w nastepnym obiegu petli. */
+b32 plex_NewestSampleTime(u16 *fifoBytes, u32 *sampleTimeUs)
+{
+    u32 before = 0;
+    u32 after = 0;
+    if(!plex_ReadSensorTime(&before) || imu.getFIFOLengthBytes(fifoBytes) != BMI2_OK)
+    {
+        ++plex.stats.i2cErrors;
+        return false;
+    }
+
+    u32 readUs = micros();
+    if(!plex_ReadSensorTime(&after))
+    {
+        ++plex.stats.i2cErrors;
+        return false;
+    }
+
+    if(before / plex.sampleTicks != after / plex.sampleTicks)
+    {
+        return false;
+    }
+
+    u32 ageUs = (after % plex.sampleTicks) * 1000000UL / SENSORTIME_TICKS_PER_SECOND;
+    *sampleTimeUs = readUs - ageUs;
+    return true;
+}
+
+void plex_CountFrame(u32 reads, u32 waitingReads, u32 sendUs, b32 sent)
+{
+    if(!sent)
+    {
+        ++plex.stats.failedSends;
+        plex.stats.lostSamples += reads;
+        return;
+    }
+
+    ++plex.stats.frames;
+    plex.stats.samples += reads;
+    if(reads > plex.packet.readsPerFrame)
+    {
+        ++plex.stats.catchUpFrames;
+    }
+    if(waitingReads > plex.stats.maxWaitingSamples)
+    {
+        plex.stats.maxWaitingSamples = waitingReads;
+    }
+    if(sendUs > plex.stats.maxSendUs)
+    {
+        plex.stats.maxSendUs = sendUs;
+    }
+}
+
+void plex_ReportStats(u32 timeNowUs)
+{
+    if(timeNowUs - plex.stats.sinceUs < SecondsToMicro(1))
+    {
+        return;
+    }
+
+    if(Serial)
+    {
+        Serial.print("BLE: ramki ");
+        Serial.print(plex.stats.frames);
+        Serial.print(", probki ");
+        Serial.print(plex.stats.samples);
+        Serial.print(", z doganianiem ");
+        Serial.print(plex.stats.catchUpFrames);
+        Serial.print(", max czekajacych probek ");
+        Serial.print(plex.stats.maxWaitingSamples);
+        Serial.print(", max wysylanie us ");
+        Serial.print(plex.stats.maxSendUs);
+        Serial.print(", utracone probki ");
+        Serial.print(plex.stats.lostSamples);
+        Serial.print(", nieudane wysylanie ");
+        Serial.print(plex.stats.failedSends);
+        Serial.print(", bledy I2C ");
+        Serial.println(plex.stats.i2cErrors);
+    }
+
+    plex.stats = (struct plex_stats){0};
+    plex.stats.sinceUs = timeNowUs;
+}
+
 void setup()
 {
     Serial.begin(115200);
@@ -348,6 +482,9 @@ void setup()
         bleService.addCharacteristic(dataCharacteristic);
         bleService.addCharacteristic(rateCharacteristic);
         BLE.addService(bleService);
+        /*NOTE: modul prosi o spotkania z telefonem co 7,5-15 ms (jednostki 1,25 ms).
+         * Telefon moze odmowic, wtedy pomaga bufor FIFO opisany w loop(). */
+        BLE.setConnectionInterval(6, 12);
         BLE.advertise();
 
         int result = imu.beginI2C(BMI270_ADDR);
@@ -477,14 +614,24 @@ void loop()
     BLE.poll();
     plex.bleCentral = BLE.central();
 
-    if(plex.bleCentral.connected())
+    b32 connected = plex.bleCentral.connected();
+    if(connected != plex.connected)
     {
-        Serial.println("dziala bt");
+        plex.connected = connected;
+        Serial.println(connected ? "BLE: polaczono" : "BLE: rozlaczono");
+    }
+
+    if(connected)
+    {
         b32 mtuChanged = plex_UpdateConnectionMtu();
         u32 maxReads = 0;
         if(plex.maxNotificationBytes >= sizeof(plex.packet.header))
         {
             maxReads = (plex.maxNotificationBytes - sizeof(plex.packet.header)) / sizeof(struct imu_data);
+        }
+        if(maxReads > ArrayCount(plex.packet.imuData))
+        {
+            maxReads = ArrayCount(plex.packet.imuData);
         }
 
         if(mtuChanged && plex.packet.readsPerFrame > maxReads)
@@ -523,17 +670,44 @@ void loop()
             plex.lastSendTimeUs = timeNowUs;
             return;
         }
-        u32 elapsedSinceLastSend = timeNowUs - plex.lastSendTimeUs;
+        plex_ReportStats(timeNowUs);
 
-        if(elapsedSinceLastSend >= BLE_SEND_INTERVAL_US)
+        /*NOTE: FIFO czujnika jest buforem, wiec nie czyscimy go po ramce. writeValue czeka, gdy bufory
+         * radia sa pelne (lacze przyjmuje ramki rzadziej niz co 15 ms). W tym czasie probki zbieraja sie
+         * w FIFO, a nastepna ramka zabiera wszystkie zalegle, do limitu MTU. W naglowku readsPerFrame
+         * zostaje ustawiona wartoscia, od ktorej zalezy ODR, a liczbe probek wyznacza dlugosc ramki. */
+        if(maxReads > 0)
         {
-            u32 bytesToRead = sizeof(struct imu_data) * plex.packet.readsPerFrame;
             u16 fifoBytes = 0;
+            if(imu.getFIFOLengthBytes(&fifoBytes) != BMI2_OK)
+            {
+                ++plex.stats.i2cErrors;
+                return;
+            }
 
-            if(imu.getFIFOLengthBytes(&fifoBytes) != BMI2_OK || fifoBytes < bytesToRead)
+            if(fifoBytes >= FIFO_OVERFLOW_GUARD_BYTES)
+            {
+                u32 lostReads = fifoBytes / sizeof(struct imu_data);
+                plex.stats.lostSamples += lostReads;
+                Serial.print("FIFO: przepelnienie, utracone probki: ");
+                Serial.println(lostReads);
+                plex_ResetBuffer();
+                return;
+            }
+
+            if(fifoBytes / sizeof(struct imu_data) < plex.packet.readsPerFrame)
             {
                 return;
             }
+
+            u32 newestSampleTimeUs = 0;
+            if(!plex_NewestSampleTime(&fifoBytes, &newestSampleTimeUs))
+            {
+                return;
+            }
+            u32 waitingReads = fifoBytes / sizeof(struct imu_data);
+            u32 reads = waitingReads < maxReads ? waitingReads : maxReads;
+            u32 bytesToRead = sizeof(struct imu_data) * reads;
 
             Wire.beginTransmission(BMI270_ADDR);
 
@@ -542,7 +716,8 @@ void loop()
 
             if(Wire.endTransmission(false) == 0)
             {
-                plex.packet.timestampUs = micros();
+                /*NOTE: znacznik czasu ostatniej probki w ramce; probki, ktore zostaja w FIFO, sa od niej nowsze */
+                plex.packet.timestampUs = newestSampleTimeUs - (waitingReads - reads) * plex.samplePeriodUs;
                 u32 bytesRead = Wire.requestFrom(BMI270_ADDR, (size_t)bytesToRead);
 
                 if(bytesRead == bytesToRead)
@@ -563,30 +738,33 @@ void loop()
                         assert(packetSize <= sizeof(plex.packet));
                         assert(packetSize <= plex.maxNotificationBytes);
 
-                        i32 characteristicBytesWritten = dataCharacteristic.writeValue((u8 *)&plex.packet, packetSize);
-                        if(characteristicBytesWritten != (i32)packetSize)
-                        {
-                            /*TODO(bartek): jakis blad tutaj */
-                        }
+                        /*NOTE: writeValue zwraca 1, gdy powiadomienie poszlo, i 0, gdy nikt go nie subskrybuje */
+                        u32 sendStartUs = micros();
+                        b32 sent = dataCharacteristic.writeValue((u8 *)&plex.packet, packetSize);
+                        plex_CountFrame(reads, waitingReads, micros() - sendStartUs, sent);
+                        plex.lastSendTimeUs = sendStartUs;
+                        return;
                     }
-                    else
-                    {
-                        Serial.println("FIFO: niepelny odczyt");
-                    }
+                    Serial.println("FIFO: niepelny odczyt");
                 }
                 else
                 {
                     Serial.println("FIFO: niepelny odczyt z magistrali I2C");
                 }
 
+                /*NOTE: po niepelnym odczycie FIFO nie zaczyna sie na granicy probki, wiec je czyscimy */
+                plex.stats.lostSamples += waitingReads;
+                ++plex.stats.i2cErrors;
                 plex_ResetBuffer();
-                plex.lastSendTimeUs += BLE_SEND_INTERVAL_US;
+            }
+            else
+            {
+                ++plex.stats.i2cErrors;
             }
         }
     }
     else
     {
-        Serial.println("nie dziala bt");
         plex.lastSendTimeUs = 0;
         if(plex.connectionHandle != BLE_INVALID_HANDLE)
         {
