@@ -361,7 +361,7 @@ void setup()
         {
             Serial.println("BMI270: ok");
             plex.packet.readsPerFrame = 1;
-            if(plex_SetODR(plex.readsPerFrame) == false)
+            if(plex_SetODR(plex.userReadsPerFrame) == false)
             {
                 Serial.println("nie mozna ustawic odr na 1");
                 while(1);
